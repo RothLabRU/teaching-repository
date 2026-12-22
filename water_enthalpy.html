@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Water Enthalpy Change Animation</title>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; padding: 16px; background: #f8fafc; color: #0f172a; }
+    .container { max-width: 900px; margin: 0 auto; background: #fff; border-radius: 12px; padding: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.06); }
+    h2 { margin: 0 0 12px; font-size: 1.25rem; color: #1e293b; }
+    .controls { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; margin-bottom: 16px; padding: 12px; background: #f1f5f9; border-radius: 8px; }
+    .control-group { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; font-weight: 600; color: #334155; }
+    input[type="number"] { width: 90px; padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.95rem; }
+    .toggle-group { display: flex; border: 1px solid #cbd5e1; border-radius: 6px; overflow: hidden; }
+    .toggle-btn { padding: 6px 12px; border: none; background: #fff; cursor: pointer; font-size: 0.85rem; font-weight: 600; color: #475569; }
+    .toggle-btn.active { background: #2563eb; color: #fff; }
+    .btn-play { padding: 8px 16px; border: none; border-radius: 6px; background: #0f766e; color: #fff; font-weight: 600; cursor: pointer; font-size: 0.9rem; }
+    .btn-play:hover { background: #0d9488; }
+    .readout { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; font-size: 0.9rem; }
+    .badge { padding: 6px 12px; border-radius: 6px; background: #e2e8f0; font-weight: 600; }
+    .badge.heating { background: #fee2e2; color: #991b1b; }
+    .badge.cooling { background: #dbeafe; color: #1e40af; }
+    .chart-wrapper { position: relative; width: 100%; height: 400px; }
+    canvas { width: 100%; height: 100%; display: block; border-radius: 6px; }
+    #tooltip {
+      position: absolute;
+      pointer-events: none;
+      background: rgba(15, 23, 42, 0.92);
+      color: #fff;
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 0.8rem;
+      white-space: nowrap;
+      display: none;
+      z-index: 10;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h2>Water Enthalpy Change (Heating / Cooling)</h2>
+    <div class="controls">
+      <div class="control-group">
+        <label for="tStart">Start Temp (°C)</label>
+        <input id="tStart" type="number" min="-50" max="150" value="20" />
+      </div>
+      <div class="control-group">
+        <label for="tEnd">Final Temp (°C)</label>
+        <input id="tEnd" type="number" min="-50" max="150" value="120" />
+      </div>
+      <div class="control-group">
+        <label>Units</label>
+        <div class="toggle-group">
+          <button id="unitJ" class="toggle-btn active" onclick="setUnits('J/kg')">J/kg</button>
+          <button id="unitCal" class="toggle-btn" onclick="setUnits('cal/g')">cal/g</button>
+        </div>
+      </div>
+      <button class="btn-play" onclick="playAnimation()">&#9654; Play / Replay</button>
+    </div>
+
+    <div class="readout">
+      <div id="processBadge" class="badge heating">Heating (Endothermic)</div>
+      <div id="totalDeltaH" class="badge">Total &Delta;h: --</div>
+      <div id="liveStatus" class="badge">Current: --</div>
+    </div>
+
+    <div class="chart-wrapper" id="chartWrapper">
+      <canvas id="enthalpyCanvas"></canvas>
+      <div id="tooltip"></div>
+    </div>
+  </div>
+
+  <script>
+    let currentUnits = 'J/kg';
+    let animFrame = null;
+    let state = {
+      pts: [],
+      drawCount: 0,
+      xMin: 10,
+      xMax: 130,
+      yMax: 1000,
+      heating: true,
+      total: 0
+    };
+
+    const CONSTANTS = {
+      'J/kg': { c_ice: 2090, L_f: 334000, c_water: 4184, L_v: 2260000, c_steam: 2010 },
+      'cal/g': { c_ice: 0.50, L_f: 80, c_water: 1.00, L_v: 540, c_steam: 0.48 }
+    };
+
+    const PADDING = { top: 24, right: 28, bottom: 62, left: 95 };
+
+    function computePath(tStart, tEnd, units) {
+      const k = CONSTANTS[units];
+      const heating = tEnd >= tStart;
+      const dir = heating ? 1 : -1;
+      const pts = [];
+      let cumH = 0;
+
+      function pushPoint(t, h, phase) {
+        pts.push({ x: t, y: Math.abs(h), signedY: h, phase: phase });
+      }
+
+      function getPhase(t) {
+        if (t < 0) return 'Ice';
+        if (t === 0) return heating ? 'Melting (0 °C)' : 'Freezing (0 °C)';
+        if (t < 100) return 'Liquid Water';
+        if (t === 100) return heating ? 'Boiling (100 °C)' : 'Condensing (100 °C)';
+        return 'Steam';
+      }
+
+      const stops = [tStart];
+      if ((tStart < 0 && tEnd > 0) || (tStart > 0 && tEnd < 0)) stops.push(0);
+      if ((tStart < 100 && tEnd > 100) || (tStart > 100 && tEnd < 100)) stops.push(100);
+      stops.push(tEnd);
+      if (heating) stops.sort((a, b) => a - b);
+      else stops.sort((a, b) => b - a);
+
+      pushPoint(tStart, 0, getPhase(tStart));
+
+      for (let i = 0; i < stops.length - 1; i++) {
+        const a = stops[i];
+        const b = stops[i + 1];
+        const mid = (a + b) / 2;
+        let c = k.c_water;
+        let ph = 'Liquid Water';
+        if (mid < 0) { c = k.c_ice; ph = 'Ice'; }
+        else if (mid > 100) { c = k.c_steam; ph = 'Steam'; }
+
+        const steps = Math.max(12, Math.round(Math.abs(b - a)));
+        for (let s = 1; s <= steps; s++) {
+          const t = a + ((b - a) * s) / steps;
+          const dh = c * (t - a);
+          pushPoint(t, cumH + dh, ph);
+        }
+        cumH += c * (b - a);
+
+        if (b === 0 && i < stops.length - 2) {
+          const subSteps = 12;
+          for (let s = 1; s <= subSteps; s++) {
+            const dh = dir * k.L_f * (s / subSteps);
+            pushPoint(0, cumH + dh, heating ? 'Melting (0 °C)' : 'Freezing (0 °C)');
+          }
+          cumH += dir * k.L_f;
+        } else if (b === 100 && i < stops.length - 2) {
+          const subSteps = 20;
+          for (let s = 1; s <= subSteps; s++) {
+            const dh = dir * k.L_v * (s / subSteps);
+            pushPoint(100, cumH + dh, heating ? 'Boiling (100 °C)' : 'Condensing (100 °C)');
+          }
+          cumH += dir * k.L_v;
+        }
+      }
+      return { pts: pts, total: cumH, heating: heating };
+    }
+
+    function formatVal(v) {
+      return currentUnits === 'J/kg'
+        ? Math.round(v).toLocaleString() + ' J/kg'
+        : v.toFixed(1) + ' cal/g';
+    }
+
+    function niceMax(val) {
+      if (val <= 0) return currentUnits === 'J/kg' ? 100000 : 100;
+      const exp = Math.floor(Math.log10(val));
+      const base = Math.pow(10, exp);
+      const frac = val / base;
+      let niceFrac = 10;
+      if (frac <= 1) niceFrac = 1;
+      else if (frac <= 2) niceFrac = 2;
+      else if (frac <= 5) niceFrac = 5;
+      else if (frac <= 8) niceFrac = 8;
+      return niceFrac * base;
+    }
+
+    function setUnits(u) {
+      currentUnits = u;
+      document.getElementById('unitJ').classList.toggle('active', u === 'J/kg');
+      document.getElementById('unitCal').classList.toggle('active', u === 'cal/g');
+      updateAndDraw(false);
+    }
+
+    function drawCanvas() {
+      const canvas = document.getElementById('enthalpyCanvas');
+      const wrapper = document.getElementById('chartWrapper');
+      const dpr = window.devicePixelRatio || 1;
+      const width = wrapper.clientWidth;
+      const height = wrapper.clientHeight;
+
+      canvas.width = width * dpr;
+      canvas.height = height * dpr;
+      const ctx = canvas.getContext('2d');
+      ctx.scale(dpr, dpr);
+
+      const plotW = width - PADDING.left - PADDING.right;
+      const plotH = height - PADDING.top - PADDING.bottom;
+
+      const xToPx = (x) => PADDING.left + ((x - state.xMin) / (state.xMax - state.xMin)) * plotW;
+      const yToPx = (y) => PADDING.top + plotH - (y / state.yMax) * plotH;
+
+      // Clear background
+      ctx.clearRect(0, 0, width, height);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+
+      // Grid lines & X ticks (multiples of 10)
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1;
+      ctx.font = '12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      ctx.fillStyle = '#334155';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+
+      for (let t = state.xMin; t <= state.xMax; t += 10) {
+        const px = xToPx(t);
+        ctx.beginPath();
+        ctx.moveTo(px, PADDING.top);
+        ctx.lineTo(px, PADDING.top + plotH);
+        ctx.stroke();
+        ctx.fillText(String(t), px, PADDING.top + plotH + 8);
+      }
+
+      // Y ticks (starting at 0)
+      const yTicks = 5;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      for (let i = 0; i <= yTicks; i++) {
+        const yVal = (state.yMax * i) / yTicks;
+        const py = yToPx(yVal);
+        ctx.beginPath();
+        ctx.moveTo(PADDING.left, py);
+        ctx.lineTo(PADDING.left + plotW, py);
+        ctx.stroke();
+        const label = currentUnits === 'J/kg'
+          ? Math.round(yVal).toLocaleString()
+          : (yVal % 1 === 0 ? yVal.toFixed(0) : yVal.toFixed(1));
+        ctx.fillText(label, PADDING.left - 10, py);
+      }
+
+      // Axes borders
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(PADDING.left, PADDING.top);
+      ctx.lineTo(PADDING.left, PADDING.top + plotH);
+      ctx.lineTo(PADDING.left + plotW, PADDING.top + plotH);
+      ctx.stroke();
+
+      // Axis title labels (larger & bold)
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 16px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('Temperature (°C)', PADDING.left + plotW / 2, height - 10);
+
+      ctx.save();
+      ctx.translate(22, PADDING.top + plotH / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const yLabel = state.heating
+        ? 'Enthalpy Change Δh (' + currentUnits + ')'
+        : 'Heat Removed |Δh| (' + currentUnits + ')';
+      ctx.fillText(yLabel, 0, 0);
+      ctx.restore();
+
+      // Curve path
+      if (state.pts.length > 0 && state.drawCount > 0) {
+        ctx.strokeStyle = state.heating ? '#dc2626' : '#2563eb';
+        ctx.lineWidth = 3;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        for (let i = 0; i < state.drawCount; i++) {
+          const p = state.pts[i];
+          const px = xToPx(p.x);
+          const py = yToPx(p.y);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+
+        // Active marker
+        const cur = state.pts[state.drawCount - 1];
+        const cx = xToPx(cur.x);
+        const cy = yToPx(cur.y);
+        ctx.fillStyle = state.heating ? '#991b1b' : '#1e40af';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+    }
+
+    function updateAndDraw(animate) {
+      if (animFrame) cancelAnimationFrame(animFrame);
+      const tStart = parseFloat(document.getElementById('tStart').value) || 0;
+      const tEnd = parseFloat(document.getElementById('tEnd').value) || 100;
+      const res = computePath(tStart, tEnd, currentUnits);
+
+      const tMinRaw = Math.min(tStart, tEnd);
+      const tMaxRaw = Math.max(tStart, tEnd);
+      let xMin = Math.floor(tMinRaw / 10) * 10;
+      let xMax = Math.ceil(tMaxRaw / 10) * 10;
+      if (xMin === tMinRaw) xMin -= 10;
+      if (xMax === tMaxRaw) xMax += 10;
+
+      const maxYRaw = Math.max(...res.pts.map(p => p.y), 0);
+      state = {
+        pts: res.pts,
+        drawCount: animate ? 1 : res.pts.length,
+        xMin: xMin,
+        xMax: xMax,
+        yMax: niceMax(maxYRaw * 1.05),
+        heating: res.heating,
+        total: res.total
+      };
+
+      const badge = document.getElementById('processBadge');
+      badge.textContent = res.heating ? 'Heating (Endothermic)' : 'Cooling (Exothermic)';
+      badge.className = 'badge ' + (res.heating ? 'heating' : 'cooling');
+      document.getElementById('totalDeltaH').textContent =
+        'Total Δh: ' + (res.total >= 0 ? '+' : '') + formatVal(res.total);
+
+      drawCanvas();
+      const cur = state.pts[state.drawCount - 1];
+      document.getElementById('liveStatus').textContent =
+        'Current: ' + cur.x.toFixed(1) + ' °C (' + cur.phase + ')';
+
+      if (animate) {
+        const stepSize = Math.max(1, Math.floor(state.pts.length / 80));
+        function step() {
+          if (state.drawCount >= state.pts.length) return;
+          state.drawCount = Math.min(state.pts.length, state.drawCount + stepSize);
+          drawCanvas();
+          const c = state.pts[state.drawCount - 1];
+          document.getElementById('liveStatus').textContent =
+            'Current: ' + c.x.toFixed(1) + ' °C (' + c.phase + ')';
+          animFrame = requestAnimationFrame(step);
+        }
+        animFrame = requestAnimationFrame(step);
+      }
+    }
+
+    function playAnimation() {
+      updateAndDraw(true);
+    }
+
+    // Hover tooltip
+    const canvas = document.getElementById('enthalpyCanvas');
+    const tooltip = document.getElementById('tooltip');
+    canvas.addEventListener('mousemove', (e) => {
+      if (state.pts.length === 0) return;
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const plotW = rect.width - PADDING.left - PADDING.right;
+      const plotH = rect.height - PADDING.top - PADDING.bottom;
+      const xToPx = (x) => PADDING.left + ((x - state.xMin) / (state.xMax - state.xMin)) * plotW;
+      const yToPx = (y) => PADDING.top + plotH - (y / state.yMax) * plotH;
+
+      let best = null;
+      let bestDist = 20;
+      for (let i = 0; i < state.drawCount; i++) {
+        const p = state.pts[i];
+        const d = Math.hypot(mx - xToPx(p.x), my - yToPx(p.y));
+        if (d < bestDist) {
+          bestDist = d;
+          best = p;
+        }
+      }
+
+      if (best) {
+        tooltip.style.display = 'block';
+        tooltip.style.left = Math.min(rect.width - 210, mx + 12) + 'px';
+        tooltip.style.top = Math.max(8, my - 34) + 'px';
+        tooltip.textContent = best.phase + ' | T: ' + best.x.toFixed(1) + ' °C | Δh: ' +
+          (best.signedY >= 0 ? '+' : '') + formatVal(best.signedY);
+      } else {
+        tooltip.style.display = 'none';
+      }
+    });
+
+    canvas.addEventListener('mouseleave', () => {
+      tooltip.style.display = 'none';
+    });
+
+    document.getElementById('tStart').addEventListener('change', () => updateAndDraw(false));
+    document.getElementById('tEnd').addEventListener('change', () => updateAndDraw(false));
+    window.addEventListener('resize', drawCanvas);
+
+    updateAndDraw(false);
+  </script>
+</body>
+</html>
